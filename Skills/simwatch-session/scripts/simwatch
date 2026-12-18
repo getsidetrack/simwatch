@@ -1,0 +1,76 @@
+#!/usr/bin/env python3
+"""Hold a cooperative simulator lease for exactly one command."""
+import argparse
+import fcntl
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+import uuid
+
+
+def main():
+  parser = argparse.ArgumentParser(description=__doc__)
+  parser.add_argument("--owner", help="Public agent or session label")
+  parser.add_argument("--activity", help="Short viewer-safe task label")
+  parser.add_argument("--conversation", help="Bitrig conversation UUID, defaults to BITRIG_CONVERSATION_ID")
+  parser.add_argument("--build", help="Public build label")
+  parser.add_argument("--commit", help="Override the current Git revision")
+  parser.add_argument("--requires", help="Comma-separated SimSlim doctor features")
+  parser.add_argument("--set", choices=["default", "testing", "bitrig"], default="default")
+  parser.add_argument("udid", type=uuid.UUID)
+  parser.add_argument("command", nargs=argparse.REMAINDER)
+  args = parser.parse_args()
+  if not args.command:
+    parser.error("supply a command to run while the lease is held")
+  raw = args.conversation or os.getenv("BITRIG_CONVERSATION_ID", "")
+  try:
+    conversation = str(uuid.UUID(raw.split(":")[-1])) if raw else None
+  except ValueError:
+    parser.error("Expected a Bitrig conversation UUID")
+  thread = os.getenv("CODEX_THREAD_ID", "")
+  session = str(uuid.UUID(thread))[:8] if len(thread) == 36 and all(c in "abcdefABCDEF0123456789-" for c in thread) and len(thread.replace("-", "")) == 32 else None
+  owner = args.owner or ("Bitrig " + conversation[:8] if conversation else
+                         "Codex " + session if session else None)
+  if not owner:
+    parser.error("Use --owner outside a Bitrig or Codex session")
+  udid = str(args.udid).upper()
+  root = Path.home() / "Library/Application Support/Simwatch/Claims"
+  root.mkdir(parents=True, mode=0o700, exist_ok=True)
+  target = root / (udid + ".json")
+  lock = (root / (udid + ".lock")).open("a")
+  try:
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+  except BlockingIOError:
+    sys.exit("Simulator already claimed. Choose a different UDID.")
+  revision = args.commit or subprocess.run(
+    ["git", "rev-parse", "--short", "HEAD"], capture_output=True, text=True
+  ).stdout.strip()
+  extra = ["--set", str(Path.home() / "Library/Bitrig/Simulators")] if args.set == "bitrig" else []
+  if args.requires:
+    subprocess.run(["simslim", *extra, "doctor", udid, "--requires", args.requires], check=True)
+  env = dict(os.environ, SIMWATCH_UDID=udid, SIMWATCH_SET=args.set)
+  def heartbeat():
+    temp = target.with_suffix(".tmp")
+    temp.write_text(json.dumps(dict(owner=owner, build=args.build, commit=revision,
+                                    sourceSet=args.set, conversation=conversation,
+                                    activity=args.activity, session=session,
+                                    expires=time.time() + 60)))
+    temp.replace(target)
+  try:
+    heartbeat()
+    with subprocess.Popen(args.command, env=env, pass_fds=(lock.fileno(),)) as child:
+      while True:
+        try:
+          return child.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+          heartbeat()
+  finally:
+    target.unlink(missing_ok=True)
+    lock.close()
+
+
+if __name__ == "__main__":
+  sys.exit(main())
